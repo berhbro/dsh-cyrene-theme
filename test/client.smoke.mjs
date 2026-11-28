@@ -1481,6 +1481,16 @@ ok(
   '回归：不许给消息行加 content-visibility（行会变成 fixed 后代的包含块，把「复制/点赞」的浮空提示吃掉）',
   !/\[data-chat-flow-key\][^{]*\{[^}]*content-visibility/.test(cssText) && !/\[data-chat-flow-key\][^{]*\{[^}]*contain-intrinsic-size/.test(cssText),
 )
+ok(
+  '改动卡片的悬停预览自己带不透明纸（路径那行不再透出底下的正文）',
+  /\[data-changes-hover-preview\]\{[^}]*background:#fffafd/.test(cssText) &&
+    /\[data-changes-hover-preview\] > \*:first-child\{[^}]*background:linear-gradient\(180deg, #fff3f9/.test(cssText),
+)
+ok(
+  '深色下那张预览纸也换成不透明的深底',
+  /\[data-ds-dark-theme\][^{]*\[data-changes-hover-preview\]\{[^}]*background:#241722/.test(cssText) &&
+    /\[data-ds-dark-theme\][^{]*\[data-changes-hover-preview\] > \*:first-child\{[^}]*background:linear-gradient\(180deg, #2f1e2c/.test(cssText),
+)
 editorWb.dispatch('click', { target: editorWb.querySelector('[data-role="open-worldbook"]') })
 await tick()
 const pageWb = bootWb.doc.body.descendants().find((el) => el.className === 'cyre-overlay cyre-overlay--wide')
