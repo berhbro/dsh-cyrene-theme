@@ -1283,9 +1283,13 @@ const bootMem = await bootstrap((call) => {
   if (call.url.includes('/cyrene/memory')) {
     if (call.method === 'GET') return { status: 200, payload: { ok: true, value: memLive } }
     const body = JSON.parse(call.body)
+    if (body.rev !== memLive.rev) return { status: 409, payload: { ok: false, error: { code: 'stale' } } }
     if (body.action === 'add') {
       const item = { id: 'mem-a1b2c', text: String(body.text).trim(), tags: ['偏好'], created: '2026-10-29T12:00:00.000Z' }
       memLive = { ...memLive, rev: memNextRev(), items: [item, ...memLive.items], count: memLive.items.length + 1 }
+    } else if (body.action === 'update') {
+      const items = memLive.items.map((item) => item.id === body.id ? { ...item, text: body.text, pinned: body.pinned } : item)
+      memLive = { ...memLive, rev: memNextRev(), items }
     } else if (body.action === 'remove') {
       const items = memLive.items.filter((it) => it.id !== body.id)
       memLive = { ...memLive, rev: memNextRev(), items, count: items.length }
@@ -1364,7 +1368,7 @@ ok(
   addBody,
 )
 const cardsMem = managerMem.querySelector('[data-role="mem-list"]').descendants().filter((el) => el.className === 'cyre-mem-item')
-ok('加完列表里出现一张卡片（正文 + 日期/标签 + 删除）', cardsMem.length === 1 && /用户偏好深色主题/.test(cardsMem[0].children[0].textContent) && /2026-10-29/.test(cardsMem[0].children[1].textContent) && cardsMem[0].children.length === 3, cardsMem[0]?.children.map((c) => c.textContent))
+ok('加完列表卡片显示正文、日期及编辑和删除按钮', cardsMem.length === 1 && /用户偏好深色主题/.test(cardsMem[0].children[0].textContent) && /2026-10-29/.test(cardsMem[0].children[1].textContent) && cardsMem[0].querySelector('[data-role="mem-edit"]') && cardsMem[0].querySelector('[data-role="mem-del"]'))
 ok('加完概况行跟上（设置页那一行也刷新）', /1 条/.test(editorMem.querySelector('[data-role="memory-note"]').textContent), editorMem.querySelector('[data-role="memory-note"]').textContent)
 
 // 搜一下
@@ -1377,6 +1381,33 @@ memSearch.dispatch('input')
 ok('搜不到时给一句提示', /没有匹配的记忆/.test(listMem.children[0].textContent))
 memSearch.value = ''
 memSearch.dispatch('input')
+
+managerMem.querySelector('[data-role="mem-edit"]').dispatch('click')
+memText.value = '我的修改草稿'
+const memPinned = managerMem.querySelector('[data-role="mem-pinned"]')
+memPinned.checked = true
+memLive = { ...memLive, rev: memNextRev(), items: [{ ...memLive.items[0], text: '另一窗口已保存' }] }
+const beforeStale = bootMem.calls.length
+managerMem.querySelector('[data-role="mem-add"]').dispatch('click')
+await tick()
+ok('过期修改先读取服务器快照，同一 ID 的列表会更新且草稿和常驻选项保留',
+  bootMem.calls.slice(beforeStale).some((call) => call.method === 'GET' && call.url.endsWith('/cyrene/memory')) &&
+  listMem.children[0].children[0].textContent === '另一窗口已保存' && memText.value === '我的修改草稿' && memPinned.checked &&
+  /已刷新/.test(managerMem.querySelector('[data-role="mstatus"]').textContent))
+managerMem.querySelector('[data-role="mem-add"]').dispatch('click')
+await tick()
+ok('重试以新版本保存原 ID，列表显示常驻状态',
+  memLive.items[0].id === 'mem-a1b2c' && memLive.items[0].text === '我的修改草稿' && memLive.items[0].pinned &&
+  /全局常驻/.test(listMem.children[0].children[1].textContent))
+
+// 模拟手改文件保留原版本号与 ID，列表仍应更新正文。
+memLive = { ...memLive, items: [{ ...memLive.items[0], text: '重载后的正文' }] }
+const beforeMemReload = bootMem.calls.length
+managerMem.querySelector('[data-role="mem-reload"]').dispatch('click')
+await tick()
+ok('管理器重载显式请求磁盘，同版本且同 ID 时仍更新列表',
+  bootMem.calls.slice(beforeMemReload).some((call) => call.method === 'GET' && call.url.endsWith('/cyrene/memory?reload=1')) &&
+  listMem.children[0].children[0].textContent === '重载后的正文')
 
 // 删掉
 const beforeDel = bootMem.calls.length

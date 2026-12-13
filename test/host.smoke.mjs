@@ -7,7 +7,7 @@
  *      enabled/空白 persona 的处理、404、超大请求体、跨"重启"读取磁盘设定。
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -44,11 +44,17 @@ const tick = () => new Promise((r) => setTimeout(r, 30))
 function makeCtx(orders = {}) {
   const sections = []
   const routes = []
+  const contexts = []
+  const listeners = new Map()
   const warnings = []
   const ctx = {
     logger: { info() {}, warn: (...a) => warnings.push(a) },
     effect(fn) {
       fn()
+    },
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
     },
     systemPrompt: {
       getSectionOrder: (name) => orders[name],
@@ -61,6 +67,10 @@ function makeCtx(orders = {}) {
           spec.disposed = true
         }
       },
+      context(spec) {
+        contexts.push(spec)
+        return () => contexts.splice(contexts.indexOf(spec), 1)
+      },
     },
     webServer: {
       register(route) {
@@ -68,8 +78,18 @@ function makeCtx(orders = {}) {
       },
     },
   }
-  return { ctx, sections, routes, warnings }
+  return { ctx, sections, routes, warnings, contexts, listeners }
 }
+
+function recallAgent(cwd) {
+  return { session: { header: { cwd } } }
+}
+
+function claimRecall(box, agent, turn, text) {
+  box.listeners.get('agent/inbox/claimed')({ agent, turn, message: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+}
+
+const recallText = (box, agent) => box.contexts.find((spec) => spec.name === 'cyrene:memory-recall').text({ agent })
 
 function makeReq(method, url, body) {
   const buf = body === undefined ? null : Buffer.from(body, 'utf8')
@@ -126,11 +146,11 @@ ok(
   liveSections(A).filter((s) => s.name === 'cyrene:persona').length === 1,
   liveSections(A).map((s) => s.name),
 )
-ok('活着的第一份就是人格（记忆随后异步挂上）', liveSections(A)[0] === s0)
 const memory0 = liveSections(A).find((s) => s.name === 'cyrene:memory')
+ok('人格按 order 排在记忆前面', s0.order < memory0?.order)
 ok(
-  '0 条记忆时也挂一段常驻提示，模型才知道有记忆这回事、该往哪写',
-  memory0 !== undefined && memory0.text.includes('现在还没有记忆') && memory0.text.includes('cyrene_memory_add'),
+  '没有工具服务时只报告空库，不提示调用不存在的工具',
+  memory0 !== undefined && memory0.text.includes('现在还没有记忆') && !memory0.text.includes('cyrene_memory_'),
   memory0?.text,
 )
 ok(
@@ -707,7 +727,7 @@ ok(
   [memGet.statusCode, mem0.count, mem0.enabled, mem0.rev],
 )
 
-ok('空库仍注入记忆使用说明', liveSections(A).some((s) => s.name === 'cyrene:memory' && s.text.includes('cyrene_memory_add')))
+ok('空库仍注入状态说明', liveSections(A).some((s) => s.name === 'cyrene:memory' && s.text.includes('现在还没有记忆')))
 
 const memAdd = makeRes()
 await route.handler(makeReq('POST', '/cyrene/memory', JSON.stringify({ rev: 0, action: 'add', text: '  用户偏好深色主题  ', tags: '偏好, 环境' })), memAdd)
@@ -750,10 +770,12 @@ const memBack = makeRes()
 await route.handler(makeReq('POST', '/cyrene/memory', JSON.stringify({ rev: 2, action: 'toggle', enabled: true })), memBack)
 ok('再打开：enabled 回来', JSON.parse(memBack.body).value.enabled === true)
 const memoryBack = liveSections(A).find((s) => s.name === 'cyrene:memory')
+const testAgent = recallAgent(home)
+claimRecall(A, testAgent, 1, '用户偏好深色主题')
 ok(
-  '再打开后 section 立刻回来，条目也在',
-  memoryBack !== undefined && memoryBack.text.includes('用户偏好深色主题'),
-  memoryBack?.text,
+  '重新启用后普通记忆可按本轮任务召回',
+  !memoryBack?.text.includes('用户偏好深色主题') && recallText(A, testAgent).includes('用户偏好深色主题'),
+  recallText(A, testAgent),
 )
 
 const memBad = makeRes()
@@ -802,7 +824,7 @@ ok(
     typeof revealValue.path === 'string' && revealValue.path.endsWith('cyrene-memory.json'),
   revealValue,
 )
-ok('打开文件位置之后文件确实在磁盘上（先落盘再叫窗口）', await readFile(revealValue.path, 'utf8').then(() => true, () => false))
+ok('打开已有文件的位置不改动原文', revealValue.exists === true && await readFile(revealValue.path, 'utf8') === rawText)
 
 // ── 7h. 世界书：只在有库时挂一行索引；抓取以外的动作都可离线验证
 const WORLDBOOK_FILE = join(home, 'cyrene-worldbook.json')
@@ -945,7 +967,7 @@ modTools.apply(T.ctx)
 await tick()
 const wbTool = toolsSeen.find((def) => def.name === 'cyrene_worldbook_search')
 ok(
-  '世界书工具注册上了（和两个记忆工具一起）',
+  '世界书工具和记忆工具都注册上了',
   wbTool !== undefined && toolsSeen.some((def) => def.name === 'cyrene_memory_add'),
   toolsSeen.map((def) => def.name),
 )
@@ -959,19 +981,187 @@ ok(
 const memoryTool = toolsSeen.find((def) => def.name === 'cyrene_memory_add')
 const memorySearchTool = toolsSeen.find((def) => def.name === 'cyrene_memory_search')
 const memoryForgetTool = toolsSeen.find((def) => def.name === 'cyrene_memory_forget')
+const memoryUpdateTool = toolsSeen.find((def) => def.name === 'cyrene_memory_update')
 const routeT = T.routes[0]
 const memStateT = makeRes()
 await routeT.handler(makeReq('GET', '/cyrene/memory'), memStateT)
 const revT = JSON.parse(memStateT.body).value.rev
 const disableT = makeRes()
 await routeT.handler(makeReq('POST', '/cyrene/memory', JSON.stringify({ rev: revT, action: 'toggle', enabled: false })), disableT)
-const disabledResults = await Promise.all([memoryTool.execute({ text: '禁止写入' }), memorySearchTool.execute({}), memoryForgetTool.execute({ id: 'mem-nonexistent' })])
-ok('关闭时三个记忆工具均拒绝执行', disabledResults.every((r) => r.ok === false && r.error === 'memory-disabled'), disabledResults)
+const disabledResults = await Promise.all([memoryTool.execute({ text: '禁止写入' }), memorySearchTool.execute({}), memoryForgetTool.execute({ id: 'mem-nonexistent' }), memoryUpdateTool.execute({ id: 'mem-nonexistent', text: '禁止更正' })])
+ok('关闭时记忆工具均拒绝执行', disabledResults.every((r) => r.ok === false && r.error === 'memory-disabled'), disabledResults)
 const afterDisabled = makeRes()
 await routeT.handler(makeReq('GET', '/cyrene/memory'), afterDisabled)
 ok('禁用期间工具调用不改变记忆或版本', JSON.parse(afterDisabled.body).value.rev === revT + 1 && JSON.parse(afterDisabled.body).value.count === JSON.parse(memStateT.body).value.count)
 const enableT = makeRes()
 await routeT.handler(makeReq('POST', '/cyrene/memory', JSON.stringify({ rev: revT + 1, action: 'toggle', enabled: true })), enableT)
+
+async function memoryRequest(method = 'GET', suffix = '', payload) {
+  const res = makeRes()
+  await routeT.handler(makeReq(method, '/cyrene/memory' + suffix, JSON.stringify(payload)), res)
+  return { status: res.statusCode, ...JSON.parse(res.body) }
+}
+
+const memorySection = () => liveSections(T).find((spec) => spec.name === 'cyrene:memory')
+const baseline = await memoryRequest()
+const memoryFile = baseline.value.path
+const baselineRaw = await readFile(memoryFile, 'utf8')
+const baselinePrompt = memorySection().text
+ok('工具提示引导模型优先使用自动召回，仅在有需要时补查',
+  /cyrene_memory_add/.test(baselinePrompt) && /先使用本轮召回的记忆。只有.*才调用 cyrene_memory_search/.test(baselinePrompt) &&
+  /先使用本轮召回的记录/.test(memorySearchTool.description))
+
+const blocker = `${memoryFile}.${process.pid}.tmp`
+await mkdir(blocker)
+const failedTool = await memoryTool.execute({ text: '写盘失败回归' })
+const failedPanel = await memoryRequest('POST', '', { rev: baseline.value.rev, action: 'add', text: '面板写失败' })
+const failedSnapshot = await memoryRequest()
+ok('工具与面板如实报告写盘失败，磁盘、版本、搜索和提示词保留原快照',
+  failedTool.error === 'memory-write-failed' && failedPanel.status === 500 && failedSnapshot.value.rev === baseline.value.rev &&
+  (await memorySearchTool.execute({ query: '写盘失败回归' })).returned === 0 &&
+  memorySection().text === baselinePrompt && await readFile(memoryFile, 'utf8') === baselineRaw)
+await rmdir(blocker)
+
+const [saved, retried] = await Promise.all([
+  memoryTool.execute({ text: '写盘失败回归', tags: ['测试'] }),
+  memoryTool.execute({ text: '写盘失败回归', tags: ['测试'] }),
+])
+const savedDisk = JSON.parse(await readFile(memoryFile, 'utf8'))
+ok('恢复后并发重试同一正文和标签只写一条，并返回相同的 ID 与版本',
+  saved.ok && retried.id === saved.id && retried.rev === saved.rev && savedDisk.items.length === 1)
+
+await mkdir(blocker)
+const failedUpdate = await memoryUpdateTool.execute({ id: saved.id, text: '写不进去的新正文' })
+await rmdir(blocker)
+ok('更正写盘失败时原 ID、正文与版本均保留',
+  failedUpdate.error === 'memory-write-failed' && (await memoryRequest()).value.rev === saved.rev &&
+  (await memorySearchTool.execute({ query: saved.id })).items[0].text === savedDisk.items[0].text)
+
+const tooLong = await memoryUpdateTool.execute({ id: saved.id, text: '字'.repeat(601) })
+const original = await memorySearchTool.execute({ query: saved.id })
+const updated = await memoryUpdateTool.execute({ id: saved.id, text: '外部编辑前的规则' })
+ok('超长更正保留旧记录，合法更正在相同 ID 上提交',
+  tooLong.error === 'text-too-long' && original.items[0].text === '写盘失败回归' && updated.ok && updated.id === saved.id)
+
+const json = JSON.parse(await readFile(memoryFile, 'utf8'))
+json.items[0].text = '外部编辑后的规则'
+const editedRaw = JSON.stringify(json)
+await writeFile(memoryFile, editedRaw, 'utf8')
+await memoryRequest('POST', '/reveal')
+ok('定位时保留外部编辑的原始字节', await readFile(memoryFile, 'utf8') === editedRaw)
+const refreshed = await memoryRequest('GET', '?reload=1')
+const recallT = recallAgent(home)
+claimRecall(T, recallT, 1, json.items[0].text)
+ok('强制重载使同一 ID 的新正文同步出现在清单、搜索与提示词中',
+  refreshed.value.rev > json.rev && refreshed.value.items[0].text === json.items[0].text &&
+  (await memorySearchTool.execute({ query: saved.id })).items[0].text === json.items[0].text && recallText(T, recallT).includes(json.items[0].text))
+
+for (const broken of ['{"items":', '{"items":false}']) {
+  await writeFile(memoryFile, broken, 'utf8')
+  await memoryRequest('POST', '/reveal')
+  const failedReload = await memoryRequest('GET', '?reload=1')
+  const write = await memoryTool.execute({ text: '不应覆盖原文件' })
+  ok(`损坏文件 ${broken} 可定位且会报告错误，工具拒写并保留原文`,
+    failedReload.value.error !== null && write.error === 'memory-read-failed' && !memorySection() &&
+    recallText(T, recallT) === '' && await readFile(memoryFile, 'utf8') === broken)
+}
+
+json.enabled = false
+await writeFile(memoryFile, JSON.stringify(json), 'utf8')
+const disabledByFile = await memoryRequest('GET', '?reload=1')
+ok('外部关闭记忆并重载后，管理页仍显示条目，搜索和注入都停止',
+  disabledByFile.value.count === 1 && !disabledByFile.value.enabled && !memorySection() &&
+  (await memorySearchTool.execute({})).error === 'memory-disabled')
+
+await rm(memoryFile)
+const missing = await memoryRequest('POST', '/reveal')
+const removed = await memoryRequest('GET', '?reload=1')
+ok('文件缺失时定位父目录且不建文件，重载回到默认开启的空库',
+  missing.value.exists === false && removed.value.count === 0 && removed.value.enabled && removed.value.error === null &&
+  (await memorySearchTool.execute({})).returned === 0 && memorySection().text.includes('现在还没有记忆') &&
+  await readFile(memoryFile).then(() => false, (error) => error.code === 'ENOENT'))
+
+const pinnedRule = '交付规则\n例外：演示时保留临时文件'
+const pinned = await memoryRequest('POST', '', { rev: removed.value.rev, action: 'add', text: pinnedRule, pinned: true, tags: ['交付'] })
+for (let i = 0; i < 30; i += 1) {
+  await memoryTool.execute({ text: `交付参考 ${i}\n${'长'.repeat(560)}` })
+}
+const page = await memorySearchTool.execute({ query: '交付', limit: 300 })
+const rendered = memorySearchTool.output.render({}, page)[0].text
+ok('常驻正文完整注入一次，最终提示词不超预算；精确标签排序、摘要预算和分页生效',
+  memorySection().text.split(pinnedRule).length === 2 && memorySection().text.length <= 2600 &&
+  page.items[0].id === pinned.id && page.total === 31 && page.returned < page.total && page.nextOffset === page.returned && rendered.length <= 6000)
+
+const pinnedBefore = await memoryRequest()
+const pinnedBeforeRaw = await readFile(memoryFile, 'utf8')
+let currentRev = pinnedBefore.value.rev
+for (let i = 0; i < 4; i += 1) {
+  const next = await memoryRequest('POST', '', { rev: currentRev, action: 'add', text: `${i}${'常'.repeat(549)}`, pinned: true })
+  assert.equal(next.ok, true)
+  currentRev = next.value.rev
+}
+const budgetBefore = await readFile(memoryFile, 'utf8')
+const overBudget = await memoryRequest('POST', '', { rev: currentRev, action: 'add', text: '溢'.repeat(600), pinned: true })
+ok('常驻预算不足时返回超出的长度并保留已提交的文件',
+  budgetBefore !== pinnedBeforeRaw && overBudget.error.code === 'pinned-budget' && /超出.*\d/.test(overBudget.error.message) &&
+  await readFile(memoryFile, 'utf8') === budgetBefore && memorySection().text.split(pinnedRule).length === 2)
+
+const R = makeCtx()
+const coldMemoryModule = await import(`${MOD}?cold-memory=1`)
+coldMemoryModule.apply(R.ctx)
+const coldMemory = makeRes()
+await R.routes[0].handler(makeReq('GET', '/cyrene/memory'), coldMemory)
+await tick()
+const coldRule = JSON.parse(coldMemory.body).value.items.find((item) => item.id === pinned.id)
+ok('冷启动保留常驻规则的原 ID 与多行正文，并且只注入一次',
+  coldRule?.pinned && coldRule.text === pinnedRule &&
+  liveSections(R).find((spec) => spec.name === 'cyrene:memory').text.split(pinnedRule).length === 2)
+
+// 和桌面宿主同一顺序：认领用户消息 → assemble → pre-step → refreshContext → 模型请求。
+const cwdA = join(home, 'project-a')
+const cwdB = join(home, 'project-b')
+const agentA = recallAgent(cwdA)
+const agentB = recallAgent(cwdB)
+const oldRule = { id: 'mem-old-rule', text: '交付前删除临时文件，演示目录除外', tags: ['交付清理'], created: '2019-12-01' }
+const cache = {
+  enabled: true,
+  rev: currentRev,
+  items: [oldRule, { id: 'mem-encoding-rule', text: '中文脚本约定使用 UTF-8 编码', tags: [], created: '2019-12-02' },
+    ...Array.from({ length: 306 }, (_, i) => ({ id: `mem-other-${i}`, text: `天气闲聊记录 ${i}`, tags: [], created: '2026-12-12' }))],
+}
+await writeFile(memoryFile, JSON.stringify(cache), 'utf8')
+await memoryRequest('GET', '?reload=1')
+const scoped = await memoryTool.execute({ text: '交付前用 Alpha 验证器', tags: ['交付'], scope: 'project' }, { agent: agentA })
+const stateWithScope = await memoryRequest()
+ok('超过旧条目上限时继续保存，同时保留最旧的规则',
+  scoped.ok && stateWithScope.value.count === 309 && (await memorySearchTool.execute({ query: oldRule.id })).total === 1)
+ok('项目记录只在对应工作目录的工具可见，未知目录无法保存项目记录',
+  (await memorySearchTool.execute({ query: scoped.id }, { agent: agentA })).total === 1 &&
+  (await memorySearchTool.execute({ query: scoped.id }, { agent: agentB })).total === 0 &&
+  (await memoryForgetTool.execute({ id: scoped.id }, { agent: agentB })).error === 'not-found' &&
+  (await memoryTool.execute({ text: '缺少目录', scope: 'project' })).error === 'invalid-project')
+
+claimRecall(T, agentA, 1, '交付前要做什么？')
+const assembled = recallText(T, agentA)
+const firstRequest = await T.listeners.get('agent/pre-step')({ agent: agentA }, () => recallText(T, agentA))
+ok('首个模型请求前已召回旧规则与当前项目条目，同轮多步保持同一份上下文',
+  assembled === firstRequest && firstRequest === recallText(T, agentA) &&
+  firstRequest.includes(oldRule.text) && firstRequest.includes('Alpha 验证器') && !memorySection().text.includes(oldRule.text))
+claimRecall(T, agentB, 1, '交付前要做什么？')
+ok('并行会话按项目隔离，另一项目只拿到共同规则',
+  recallText(T, agentB).includes(oldRule.text) && !recallText(T, agentB).includes('Alpha 验证器'))
+
+T.listeners.get('session/event')(agentA.session, { type: 'turn/end', data: { turn: 1 } })
+ok('结束一轮会清除当前召回上下文', recallText(T, agentA) === '')
+claimRecall(T, agentA, 2, '继续上次的工作')
+ok('继续上次任务时可沿用本会话的主题', recallText(T, agentA).includes(oldRule.text))
+claimRecall(T, agentB, 2, '交付物人名怎么拼')
+ok('单个公共词重合时允许不召回', recallText(T, agentB) === '')
+claimRecall(T, agentB, 2, '中文脚本用什么编码')
+ok('本轮新增任务可按关键词片段重新召回', recallText(T, agentB).includes('UTF-8'))
+claimRecall(T, agentB, 3, '天气闲聊记录')
+const capped = recallText(T, agentB)
+ok('宽泛查询的自动召回最多三条，有独立长度上限', (capped.match(/^- mem-/gm) ?? []).length === 3 && capped.length <= 1200)
 
 const wbHitValue = await wbTool.execute({ query: '昔涟', limit: 1 })
 ok(
