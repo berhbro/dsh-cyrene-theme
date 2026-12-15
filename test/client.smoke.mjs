@@ -1779,6 +1779,13 @@ ok(
     !cssText.includes('[data-dsh-cyrene] [data-composer-placeholder]{color:transparent}'),
   '闸门规则：有闸门的写法在、无闸门的写法不在',
 )
+const slotPlaceholderRule = cssText.match(/^[^{}]*\[data-composer-placeholder\] > \*\{opacity:0\}/m)?.[0] ?? ''
+ok(
+  '中英文的默认占位都隐藏插槽子元素，状态占位保留宿主样式',
+  ['发消息或创建任务', '描述你想要构建的内容', 'Message or run a task', 'Describe what you want to build']
+    .every((prefix) => slotPlaceholderRule.includes(`[data-placeholder^="${prefix}"] + [data-composer-placeholder] > *`)) &&
+    !cssText.includes('[data-dsh-cyrene] [data-composer-placeholder] > *{opacity:0}'),
+)
 ok(
   '状态类提示（会话不可用/父会话离线/排队插话/计划/选择工作区）没有被写进规则里',
   !/会话不可用|父会话已离线|插话发送|选择一个工作区开始/.test(cssText),
